@@ -7,14 +7,20 @@ import (
 	"context"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"github.com/open-telemetry/opentelemetry-operator/apis/v1beta1"
+	"github.com/open-telemetry/opentelemetry-operator/internal/config"
+	"github.com/open-telemetry/opentelemetry-operator/internal/manifests"
+	"github.com/open-telemetry/opentelemetry-operator/internal/manifests/collector"
 )
 
 func TestUpdateCollectorStatusUnsupported(t *testing.T) {
@@ -182,6 +188,69 @@ func TestUpdateCollectorStatusDaemonsetMode(t *testing.T) {
 
 	assert.Equal(t, int32(1), changed.Status.Scale.Replicas, "expected replicas to be 1")
 	assert.Equal(t, "1/1", changed.Status.Scale.StatusReplicas, "expected status replicas to be 1/1")
-	assert.Contains(t, changed.Status.Scale.Selector, "customLabel=customValue", "expected selector to contain customlabel=customValue")
+	assert.Contains(t, changed.Status.Scale.Selector, "app.kubernetes.io/instance=default.test-daemonset", "expected selector to contain the instance label")
 	assert.Equal(t, "app:latest", changed.Status.Image, "expected image to be app:latest")
+}
+
+func TestUpdateCollectorStatusScaleSelector(t *testing.T) {
+	ctx := context.TODO()
+	const (
+		runningImage = "collector:0.165.0"
+		nextImage    = "collector:0.166.0"
+	)
+	instance := func(image string, labels map[string]string) v1beta1.OpenTelemetryCollector {
+		return v1beta1.OpenTelemetryCollector{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-deployment", Namespace: "default", Labels: labels},
+			Spec: v1beta1.OpenTelemetryCollectorSpec{
+				Mode:                      v1beta1.ModeDeployment,
+				OpenTelemetryCommonFields: v1beta1.OpenTelemetryCommonFields{Image: image},
+			},
+		}
+	}
+
+	for _, tt := range []struct {
+		name         string
+		labelsFilter []string
+		running      v1beta1.OpenTelemetryCollector
+		changed      v1beta1.OpenTelemetryCollector
+	}{
+		{
+			name:    "unchanged instance",
+			running: instance(runningImage, map[string]string{"team": "payments"}),
+			changed: instance(runningImage, map[string]string{"team": "payments"}),
+		},
+		{
+			name:         "label removed by the labels filter",
+			labelsFilter: []string{"team"},
+			running:      instance(runningImage, map[string]string{"team": "payments"}),
+			changed:      instance(runningImage, map[string]string{"team": "payments"}),
+		},
+		{
+			name:    "image changed while the previous pods still run",
+			running: instance(runningImage, nil),
+			changed: instance(nextImage, nil),
+		},
+		{
+			name:    "label changed while the previous pods still run",
+			running: instance(runningImage, map[string]string{"team": "payments"}),
+			changed: instance(runningImage, map[string]string{"team": "orders"}),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			deployment, err := collector.Deployment(manifests.Params{
+				Config:  config.Config{LabelsFilter: tt.labelsFilter},
+				OtelCol: tt.running,
+				Log:     logr.Discard(),
+			})
+			require.NoError(t, err)
+
+			changed := tt.changed
+			require.NoError(t, updateCollectorStatus(ctx, createMockKubernetesClientDeployment(), &changed))
+
+			selector, err := labels.Parse(changed.Status.Scale.Selector)
+			require.NoError(t, err)
+			podLabels := labels.Set(deployment.Spec.Template.Labels)
+			assert.Truef(t, selector.Matches(podLabels), "selector %q does not match pod labels %v", selector, podLabels)
+		})
+	}
 }
